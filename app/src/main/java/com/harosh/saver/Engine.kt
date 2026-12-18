@@ -37,7 +37,7 @@ import kotlin.math.min
 class Engine(private val act: MainActivity) {
 
     companion object {
-        const val VERSION = "1.1.0"
+        const val VERSION = "1.2.0"
         const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         val BUCKETS = intArrayOf(144, 240, 360, 480, 720, 1080, 1440, 2160, 4320)
         val BUCKET_NAMES = mapOf(1440 to "2K", 2160 to "4K", 4320 to "8K")
@@ -463,6 +463,48 @@ class Engine(private val act: MainActivity) {
 
     class NeedLogin(msg: String) : RuntimeException(msg)
 
+    // ---------------------------------------------------------------- Facebook photo posts
+    private fun fbPhotos(url: String): List<JSONObject> {
+        val logged = logins().optBoolean("Facebook")
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.instanceFollowRedirects = true; c.connectTimeout = 15000; c.readTimeout = 30000
+        c.setRequestProperty("User-Agent", UA)
+        c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+        c.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+        if (logged) cookieHeader("https://www.facebook.com/")?.let { c.setRequestProperty("Cookie", it) }
+        val page = unescapeJs(c.inputStream.use { String(it.readBytes()) })
+        val found = LinkedHashMap<String, Triple<String, Int, Int>>()   // photo id/key -> biggest version
+        fun put(u: String, w: Int, h: Int) {
+            if (!u.startsWith("http") || "scontent" !in u && "fbcdn" !in u) return
+            val key = u.substringBefore('?').substringAfterLast('/').replace(Regex("_[a-z]\\.jpg$"), "")
+            val cur = found[key]
+            if (cur == null || w > cur.second) found[key] = Triple(u, w, h)
+        }
+        // full-size versions in the page data
+        for (rx in listOf(
+            "\"(?:viewer_image|photo_image|image|full_image)\"\\s*:\\s*\\{\"height\"\\s*:\\s*(\\d+)\\s*,\\s*\"width\"\\s*:\\s*(\\d+)\\s*,\\s*\"uri\"\\s*:\\s*\"([^\"]+)\"",
+            "\"(?:viewer_image|photo_image|image|full_image)\"\\s*:\\s*\\{\"uri\"\\s*:\\s*\"([^\"]+)\"\\s*,\\s*\"width\"\\s*:\\s*(\\d+)\\s*,\\s*\"height\"\\s*:\\s*(\\d+)")) {
+            Regex(rx).findAll(page).forEach { m ->
+                val g = m.groupValues
+                if (g[1].startsWith("http")) put(g[1], g[2].toInt(), g[3].toInt()) else put(g[3], g[2].toInt(), g[1].toInt())
+            }
+        }
+        // small images (profile pictures, icons) are not the post
+        val big = found.values.filter { it.second >= 480 || it.second == 0 }
+        val out = mutableListOf<JSONObject>()
+        val list = if (big.isNotEmpty()) big else {
+            val og = Regex("<meta[^>]+property=\"og:image\"[^>]+content=\"([^\"]+)\"").find(page)?.groupValues?.get(1)?.replace("&amp;", "&")
+            if (og != null) listOf(Triple(og, 0, 0)) else emptyList()
+        }
+        val title = Regex("<meta[^>]+property=\"og:title\"[^>]+content=\"([^\"]*)\"").find(page)?.groupValues?.get(1) ?: ""
+        list.take(50).forEachIndexed { i, t ->
+            out.add(JSONObject().put("url", t.first).put("ext", "jpg").put("is_video", false).put("w", t.second).put("h", t.third)
+                .put("thumbsrc", t.first).put("num", i + 1).put("code", "fb").put("user", "Facebook").put("caption", title.take(200)))
+        }
+        log("fb photos $url: ${out.size}")
+        return out
+    }
+
     // ---------------------------------------------------------------- TikTok photo posts (slideshows)
     private fun ttPhotos(url: String): List<JSONObject> {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -645,11 +687,13 @@ class Engine(private val act: MainActivity) {
         }
 
         var needLogin: NeedLogin? = null
-        if (plat == "Instagram" || plat == "TikTok" && ("/photo/" in url || info == null) || info == null) {
+        val fbPhoto = plat == "Facebook" && listOf("/photo", "photo.php", "/photos/", "fbid=", "/posts/", "/permalink").any { it in url.lowercase() }
+        if (plat == "Instagram" || plat == "TikTok" && ("/photo/" in url || info == null) || fbPhoto || info == null) {
             try {
                 val items = when (plat) {
                     "Instagram" -> try { igPhotos(url).take(50) } catch (e: NeedLogin) { needLogin = e; emptyList() }
                     "TikTok" -> ttPhotos(url).take(50)
+                    "Facebook" -> fbPhotos(url)
                     else -> emptyList()
                 }
                 val photos = JSONArray()
