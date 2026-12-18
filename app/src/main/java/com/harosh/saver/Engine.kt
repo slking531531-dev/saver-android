@@ -37,7 +37,7 @@ import kotlin.math.min
 class Engine(private val act: MainActivity) {
 
     companion object {
-        const val VERSION = "1.0.1"
+        const val VERSION = "1.1.0"
         const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         val BUCKETS = intArrayOf(144, 240, 360, 480, 720, 1080, 1440, 2160, 4320)
         val BUCKET_NAMES = mapOf(1440 to "2K", 2160 to "4K", 4320 to "8K")
@@ -349,7 +349,146 @@ class Engine(private val act: MainActivity) {
         return data.optJSONObject("xdt_shortcode_media") ?: data.optJSONObject("shortcode_media")
     }
 
+    private fun igApi(url: String): JSONObject {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000; c.readTimeout = 30000
+        c.setRequestProperty("User-Agent", UA)
+        c.setRequestProperty("Accept", "*/*")
+        c.setRequestProperty("X-IG-App-ID", "936619743392459")
+        c.setRequestProperty("X-ASBD-ID", "129477")
+        c.setRequestProperty("X-IG-WWW-Claim", "0")
+        c.setRequestProperty("Referer", "https://www.instagram.com/")
+        c.setRequestProperty("Origin", "https://www.instagram.com")
+        if (logins().optBoolean("Instagram")) {
+            val ck = cookieHeader("https://www.instagram.com/") ?: ""
+            if (ck.isNotEmpty()) c.setRequestProperty("Cookie", ck)
+            Regex("csrftoken=([^;]+)").find(ck)?.let { c.setRequestProperty("X-CSRFToken", it.groupValues[1]) }
+        }
+        val code = c.responseCode
+        val text = (if (code in 200..299) c.inputStream else c.errorStream)?.use { String(it.readBytes()) } ?: ""
+        if (code !in 200..299) throw RuntimeException("Instagram $code: ${text.take(200)}")
+        return JSONObject(text)
+    }
+
+    /** Instagram app-API item (post, story, highlight) -> photo/video entries. */
+    private fun igApiItem(it: JSONObject, out: MutableList<JSONObject>, user: String, tag: String) {
+        if (it.optInt("media_type") == 8) {
+            val cm = it.optJSONArray("carousel_media") ?: return
+            for (i in 0 until cm.length()) igApiItem(cm.getJSONObject(i), out, user, tag)
+            return
+        }
+        val cands = it.optJSONObject("image_versions2")?.optJSONArray("candidates")
+        var img = ""; var iw = 0; var ih = 0
+        if (cands != null) for (i in 0 until cands.length()) {
+            val c = cands.getJSONObject(i)
+            if (c.optInt("width") > iw) { iw = c.optInt("width"); ih = c.optInt("height"); img = str(c, "url") }
+        }
+        val vids = it.optJSONArray("video_versions")
+        if (it.optInt("media_type") == 2 && vids != null && vids.length() > 0) {
+            var best = vids.getJSONObject(0)
+            for (i in 0 until vids.length()) if (vids.getJSONObject(i).optInt("width") > best.optInt("width")) best = vids.getJSONObject(i)
+            out.add(JSONObject().put("url", str(best, "url")).put("ext", "mp4").put("is_video", true)
+                .put("w", best.optInt("width")).put("h", best.optInt("height")).put("thumbsrc", img)
+                .put("num", out.size + 1).put("code", tag).put("user", user)
+                .put("caption", it.optJSONObject("caption")?.let { c -> str(c, "text") }?.take(200) ?: ""))
+        } else if (img.isNotEmpty()) {
+            out.add(JSONObject().put("url", img).put("ext", "jpg").put("is_video", false).put("w", iw).put("h", ih)
+                .put("thumbsrc", img).put("num", out.size + 1).put("code", tag).put("user", user)
+                .put("caption", it.optJSONObject("caption")?.let { c -> str(c, "text") }?.take(200) ?: ""))
+        }
+    }
+
+    private fun igProfile(username: String): JSONObject =
+        igApi("https://www.instagram.com/api/v1/users/web_profile_info/?username=$username").getJSONObject("data").getJSONObject("user")
+
+    private fun igReel(reelId: String, user: String, tag: String): List<JSONObject> {
+        val j = igApi("https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=" + URLEncoder.encode(reelId, "UTF-8"))
+        val out = mutableListOf<JSONObject>()
+        val reels = j.optJSONObject("reels")
+        val list = mutableListOf<JSONObject>()
+        if (reels != null) reels.keys().forEach { k -> reels.optJSONObject(k)?.let { list.add(it) } }
+        j.optJSONArray("reels_media")?.let { a -> for (i in 0 until a.length()) list.add(a.getJSONObject(i)) }
+        for (r in list) {
+            val items = r.optJSONArray("items") ?: continue
+            val u = r.optJSONObject("user")?.let { str(it, "username") }?.ifEmpty { null } ?: user
+            for (i in 0 until items.length()) igApiItem(items.getJSONObject(i), out, u, tag)
+        }
+        return out
+    }
+
+    /** Stories, highlights and whole profiles (needs the Instagram login, except a profile's latest posts). */
+    private fun igSpecial(url: String): List<JSONObject>? {
+        Regex("instagram\\.com/stories/highlights/(\\d+)").find(url)?.let {
+            if (!logins().optBoolean("Instagram")) throw NeedLogin("Instagram only shows highlights to logged-in accounts.")
+            return igReel("highlight:" + it.groupValues[1], "", "highlight_" + it.groupValues[1])
+        }
+        Regex("instagram\\.com/stories/([A-Za-z0-9._]+)/?(\\d+)?").find(url)?.let { m ->
+            if (!logins().optBoolean("Instagram")) throw NeedLogin("Instagram only shows stories to logged-in accounts.")
+            val user = m.groupValues[1]
+            val id = str(igProfile(user), "id")
+            val all = igReel(id, user, "story")
+            val one = m.groupValues[2]
+            return if (one.isNotEmpty()) all.filter { one in it.optString("url") }.ifEmpty { all } else all
+        }
+        val pm = Regex("instagram\\.com/([A-Za-z0-9._]+)/?(?:\\?.*)?$").find(url) ?: return null
+        val user = pm.groupValues[1]
+        if (user in setOf("p", "reel", "reels", "tv", "stories", "explore", "accounts")) return null
+        val out = mutableListOf<JSONObject>()
+        val prof = igProfile(user)
+        if (logins().optBoolean("Instagram")) {
+            val id = str(prof, "id")
+            var maxId = ""
+            var pages = 0
+            while (out.size < 50 && pages < 4) {
+                val j = igApi("https://www.instagram.com/api/v1/feed/user/$id/?count=33" + if (maxId.isNotEmpty()) "&max_id=$maxId" else "")
+                val items = j.optJSONArray("items") ?: break
+                for (i in 0 until items.length()) { if (out.size >= 50) break; igApiItem(items.getJSONObject(i), out, user, str(items.getJSONObject(i), "code")) }
+                maxId = str(j, "next_max_id"); pages++
+                if (!j.optBoolean("more_available") || maxId.isEmpty()) break
+            }
+        } else {
+            val edges = prof.optJSONObject("edge_owner_to_timeline_media")?.optJSONArray("edges")
+            if (edges != null) for (i in 0 until edges.length()) {
+                val n = edges.getJSONObject(i).optJSONObject("node") ?: continue
+                val src = str(n, "display_url"); if (src.isEmpty()) continue
+                val d = n.optJSONObject("dimensions")
+                out.add(JSONObject().put("url", src).put("ext", "jpg").put("is_video", false)
+                    .put("w", d?.optInt("width") ?: 0).put("h", d?.optInt("height") ?: 0).put("thumbsrc", src)
+                    .put("num", out.size + 1).put("code", str(n, "shortcode")).put("user", user).put("caption", ""))
+            }
+        }
+        if (out.isEmpty() && !logins().optBoolean("Instagram")) throw NeedLogin("Log in to Instagram to download a whole profile.")
+        return out
+    }
+
+    class NeedLogin(msg: String) : RuntimeException(msg)
+
+    // ---------------------------------------------------------------- TikTok photo posts (slideshows)
+    private fun ttPhotos(url: String): List<JSONObject> {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.instanceFollowRedirects = true; c.connectTimeout = 15000; c.readTimeout = 30000
+        c.setRequestProperty("User-Agent", UA)
+        c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+        val page = c.inputStream.use { String(it.readBytes()) }
+        val raw = Regex("<script[^>]+id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\"[^>]*>(.*?)</script>", RegexOption.DOT_MATCHES_ALL).find(page)?.groupValues?.get(1)
+            ?: return emptyList()
+        val item = JSONObject(raw).optJSONObject("__DEFAULT_SCOPE__")?.optJSONObject("webapp.video-detail")
+            ?.optJSONObject("itemInfo")?.optJSONObject("itemStruct") ?: return emptyList()
+        val imgs = item.optJSONObject("imagePost")?.optJSONArray("images") ?: return emptyList()
+        val user = item.optJSONObject("author")?.let { str(it, "uniqueId") } ?: ""
+        val out = mutableListOf<JSONObject>()
+        for (i in 0 until imgs.length()) {
+            val im = imgs.getJSONObject(i)
+            val src = im.optJSONObject("imageURL")?.optJSONArray("urlList")?.optString(0) ?: continue
+            out.add(JSONObject().put("url", src).put("ext", "jpg").put("is_video", false)
+                .put("w", im.optInt("imageWidth")).put("h", im.optInt("imageHeight")).put("thumbsrc", src)
+                .put("num", i + 1).put("code", str(item, "id")).put("user", user).put("caption", str(item, "desc").take(200)))
+        }
+        return out
+    }
+
     private fun igPhotos(url: String): List<JSONObject> {
+        igSpecial(url)?.let { return it }
         val m = Regex("instagram\\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)").find(url) ?: return emptyList()
         val code = m.groupValues[2]
         val items = mutableListOf<JSONObject>()
@@ -505,17 +644,26 @@ class Engine(private val act: MainActivity) {
             res.put("page_url", str(info, "webpage_url").ifEmpty { url })
         }
 
-        if (plat == "Instagram" || "/photo/" in url || info == null) {
+        var needLogin: NeedLogin? = null
+        if (plat == "Instagram" || plat == "TikTok" && ("/photo/" in url || info == null) || info == null) {
             try {
-                val items = if (plat == "Instagram") igPhotos(url).take(40) else emptyList()
+                val items = when (plat) {
+                    "Instagram" -> try { igPhotos(url).take(50) } catch (e: NeedLogin) { needLogin = e; emptyList() }
+                    "TikTok" -> ttPhotos(url).take(50)
+                    else -> emptyList()
+                }
                 val photos = JSONArray()
+                // thumbnails in parallel (a profile can have 50 items)
+                val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+                val thumbs = items.map { it2 -> pool.submit<String> { val ts = it2.optString("thumbsrc"); if (ts.isNotEmpty()) dataUri(ts, url) else "" } }
+                pool.shutdown()
                 items.forEachIndexed { i, it ->
                     val w = it.optInt("w"); val h = it.optInt("h")
                     val ext = it.optString("ext", "jpg")
                     val ts = it.optString("thumbsrc")
                     photos.put(JSONObject().put("id", "p$i").put("url", it.optString("url")).put("ext", ext).put("is_video", it.optBoolean("is_video"))
                         .put("res", if (w > 0) "$w×$h" else "")
-                        .put("thumb", if (ts.isNotEmpty()) dataUri(ts, url) else "")
+                        .put("thumb", try { thumbs[i].get() } catch (_: Throwable) { "" })
                         .put("name", safeName("${it.optString("user").ifEmpty { plat }}_${it.optString("code")}_${it.optInt("num")}", 80) + ".$ext"))
                 }
                 res.put("photos", photos)
@@ -528,6 +676,7 @@ class Engine(private val act: MainActivity) {
         }
 
         if (res.getJSONArray("video").length() == 0 && res.getJSONArray("audio").length() == 0 && res.getJSONArray("photos").length() == 0) {
+            needLogin?.let { return err((it.message ?: "") + " Tap \"Log in to Instagram\" below, then try again.", "Instagram") }
             val raw2 = ytErr ?: "Nothing found"
             if (plat == "Instagram" && "/stories/" in url && !logins().optBoolean("Instagram"))
                 return err("Instagram only shows stories to logged-in accounts. Tap \"Log in to Instagram\" once, then paste the story link again.", "Instagram")
