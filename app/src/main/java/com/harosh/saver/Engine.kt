@@ -24,6 +24,8 @@ import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -35,7 +37,7 @@ import kotlin.math.min
 class Engine(private val act: MainActivity) {
 
     companion object {
-        const val VERSION = "1.0.0"
+        const val VERSION = "1.0.1"
         const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
         val BUCKETS = intArrayOf(144, 240, 360, 480, 720, 1080, 1440, 2160, 4320)
         val BUCKET_NAMES = mapOf(1440 to "2K", 2160 to "4K", 4320 to "8K")
@@ -321,19 +323,77 @@ class Engine(private val act: MainActivity) {
         return n
     }
 
+    private fun igGraphql(code: String): JSONObject? {
+        val vars = JSONObject().put("shortcode", code).put("fetch_tagged_user_count", JSONObject.NULL)
+            .put("hoisted_comment_id", JSONObject.NULL).put("hoisted_reply_id", JSONObject.NULL).toString()
+        val body = "av=0&__d=www&__user=0&__a=1&__req=3&dpr=2&__ccg=UNKNOWN&server_timestamps=true" +
+            "&doc_id=8845758582119845&variables=" + URLEncoder.encode(vars, "UTF-8")
+        val c = URL("https://www.instagram.com/graphql/query").openConnection() as HttpURLConnection
+        c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 15000; c.readTimeout = 30000
+        c.setRequestProperty("User-Agent", UA)
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        c.setRequestProperty("Accept", "*/*")
+        c.setRequestProperty("X-IG-App-ID", "936619743392459")
+        c.setRequestProperty("X-ASBD-ID", "129477")
+        c.setRequestProperty("X-IG-WWW-Claim", "0")
+        c.setRequestProperty("Origin", "https://www.instagram.com")
+        c.setRequestProperty("Referer", "https://www.instagram.com/p/$code/")
+        if (logins().optBoolean("Instagram")) {
+            val ck = cookieHeader("https://www.instagram.com/") ?: ""
+            if (ck.isNotEmpty()) c.setRequestProperty("Cookie", ck)
+            Regex("csrftoken=([^;]+)").find(ck)?.let { c.setRequestProperty("X-CSRFToken", it.groupValues[1]) }
+        }
+        c.outputStream.use { it.write(body.toByteArray()) }
+        val text = c.inputStream.use { String(it.readBytes()) }
+        val data = JSONObject(text).optJSONObject("data") ?: return null
+        return data.optJSONObject("xdt_shortcode_media") ?: data.optJSONObject("shortcode_media")
+    }
+
     private fun igPhotos(url: String): List<JSONObject> {
         val m = Regex("instagram\\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)").find(url) ?: return emptyList()
         val code = m.groupValues[2]
         val items = mutableListOf<JSONObject>()
         val seen = HashSet<String>()
-        val add = { src: String, w: Int, h: Int ->
+        val addItem = { src: String, w: Int, h: Int, video: Boolean, thumb: String ->
             val key = src.substringBefore('?').substringAfterLast('/')
             if (seen.add(key)) {
-                items.add(JSONObject().put("url", src).put("ext", "jpg").put("is_video", false).put("w", w).put("h", h)
+                items.add(JSONObject().put("url", src).put("ext", if (video) "mp4" else "jpg").put("is_video", video).put("w", w).put("h", h)
+                    .put("thumbsrc", thumb.ifEmpty { if (video) "" else src })
                     .put("num", items.size + 1).put("code", code).put("user", "").put("caption", ""))
                 1
             } else 0
         }
+        val add = { src: String, w: Int, h: Int -> addItem(src, w, h, false, "") }
+
+        // 1) public post data (same source yt-dlp uses): every carousel photo + video, caption, username
+        try {
+            val media = igGraphql(code)
+            if (media != null) {
+                val nodes = mutableListOf<JSONObject>()
+                val edges = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+                if (edges != null) for (i in 0 until edges.length()) edges.getJSONObject(i).optJSONObject("node")?.let { nodes.add(it) }
+                else nodes.add(media)
+                for (n in nodes) {
+                    val dims = n.optJSONObject("dimensions")
+                    val w = dims?.optInt("width") ?: 0; val h = dims?.optInt("height") ?: 0
+                    val res = n.optJSONArray("display_resources")
+                    var best = str(n, "display_url")
+                    if (res != null && res.length() > 0) {
+                        var bw = -1
+                        for (i in 0 until res.length()) { val r = res.getJSONObject(i); if (r.optInt("config_width") > bw) { bw = r.optInt("config_width"); best = str(r, "src") } }
+                    }
+                    if (n.optBoolean("is_video") && str(n, "video_url").isNotEmpty()) addItem(str(n, "video_url"), w, h, true, best)
+                    else if (best.isNotEmpty()) addItem(best, w, h, false, best)
+                }
+                val user = media.optJSONObject("owner")?.let { str(it, "username") } ?: ""
+                val capEdges = media.optJSONObject("edge_media_to_caption")?.optJSONArray("edges")
+                val cap = if (capEdges != null && capEdges.length() > 0) capEdges.getJSONObject(0).optJSONObject("node")?.let { str(it, "text") } ?: "" else ""
+                items.forEach { it.put("user", user).put("caption", cap.take(200)) }
+                log("ig graphql $code: ${items.size} items")
+                if (items.isNotEmpty()) return items
+            }
+        } catch (e: Throwable) { log("ig graphql $code: $e") }
+
         val logged = logins().optBoolean("Instagram")
         var page = ""
         for (src in listOf("https://www.instagram.com/p/$code/embed/captioned/", "https://www.instagram.com/p/$code/embed/", "https://www.instagram.com/p/$code/")) {
@@ -387,9 +447,32 @@ class Engine(private val act: MainActivity) {
         return clean.take(300).ifEmpty { "Unknown error" }
     }
 
+    /** facebook.com/share/..., fb.watch/... are short links: follow them to the real post/video link. */
+    private fun resolveShare(url: String): String {
+        val l = url.lowercase()
+        if (platformOf(url) != "Facebook" || !("/share/" in l || "fb.watch" in l)) return url
+        return try {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = true; c.connectTimeout = 15000; c.readTimeout = 20000
+            c.setRequestProperty("User-Agent", UA)
+            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            if (logins().optBoolean("Facebook")) cookieHeader("https://www.facebook.com/")?.let { c.setRequestProperty("Cookie", it) }
+            val body = try { c.inputStream.use { String(it.readBytes()) } } catch (_: Throwable) { "" }
+            var fin = c.url.toString()
+            if ("/login" in fin) Regex("[?&]next=([^&]+)").find(fin)?.let { fin = URLDecoder.decode(it.groupValues[1], "UTF-8") }
+            if ("/share/" in fin || "/login" in fin) {
+                Regex("<meta[^>]+property=\"og:url\"[^>]+content=\"([^\"]+)\"").find(body)?.let { fin = it.groupValues[1].replace("&amp;", "&") }
+                    ?: Regex("<link[^>]+rel=\"canonical\"[^>]+href=\"([^\"]+)\"").find(body)?.let { fin = it.groupValues[1].replace("&amp;", "&") }
+            }
+            log("fb share $url -> $fin")
+            if (fin.startsWith("http") && "/login" !in fin) fin else url
+        } catch (e: Throwable) { log("fb share: $e"); url }
+    }
+
     private fun analyze(raw: String): JSONObject {
         var url = raw.trim()
         if (!url.startsWith("http")) url = Regex("https?://\\S+").find(url)?.value ?: return err("Paste a link that starts with https://")
+        url = resolveShare(url)
         waitReady()
         val plat = platformOf(url)
         val res = JSONObject().put("ok", true).put("url", url).put("platform", plat).put("title", "").put("uploader", "")
@@ -428,10 +511,12 @@ class Engine(private val act: MainActivity) {
                 val photos = JSONArray()
                 items.forEachIndexed { i, it ->
                     val w = it.optInt("w"); val h = it.optInt("h")
-                    photos.put(JSONObject().put("id", "p$i").put("url", it.optString("url")).put("ext", "jpg").put("is_video", false)
+                    val ext = it.optString("ext", "jpg")
+                    val ts = it.optString("thumbsrc")
+                    photos.put(JSONObject().put("id", "p$i").put("url", it.optString("url")).put("ext", ext).put("is_video", it.optBoolean("is_video"))
                         .put("res", if (w > 0) "$w×$h" else "")
-                        .put("thumb", dataUri(it.optString("url"), url))
-                        .put("name", safeName("${it.optString("user").ifEmpty { plat }}_${it.optString("code")}_${it.optInt("num")}", 80) + ".jpg"))
+                        .put("thumb", if (ts.isNotEmpty()) dataUri(ts, url) else "")
+                        .put("name", safeName("${it.optString("user").ifEmpty { plat }}_${it.optString("code")}_${it.optInt("num")}", 80) + ".$ext"))
                 }
                 res.put("photos", photos)
                 if (items.isNotEmpty()) {
@@ -657,31 +742,66 @@ class Engine(private val act: MainActivity) {
         val info = LOGIN[site] ?: return
         act.runOnUiThread {
             val d = Dialog(act, android.R.style.Theme_Black_NoTitleBar)
+            val root = android.widget.LinearLayout(act).apply { orientation = android.widget.LinearLayout.VERTICAL; setBackgroundColor(0xFF070B14.toInt()) }
+            val bar = android.widget.LinearLayout(act).apply { orientation = android.widget.LinearLayout.HORIZONTAL; setPadding(24, 24, 24, 24) }
+            val title = android.widget.TextView(act).apply {
+                text = "Log in to $site, then tap Done"; setTextColor(0xFFE8EEFC.toInt()); textSize = 15f
+                layoutParams = android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val doneBtn = android.widget.Button(act).apply { text = "Done" }
+            val closeBtn = android.widget.Button(act).apply { text = "✕" }
+            bar.addView(title); bar.addView(doneBtn); bar.addView(closeBtn)
             val wv = WebView(act)
             wv.settings.javaScriptEnabled = true
             wv.settings.domStorageEnabled = true
-            wv.webViewClient = WebViewClient()
+            // look like normal Chrome (some sites refuse logins inside app web views)
+            wv.settings.userAgentString = wv.settings.userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
+            wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
+                    val sch = request.url.scheme ?: ""
+                    return sch != "http" && sch != "https"   // ignore intent:// fb:// instagram:// app links
+                }
+            }
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
-            d.setContentView(wv)
+            root.addView(bar)
+            root.addView(wv, android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            d.setContentView(root)
+
             var done = false
             val h = Handler(Looper.getMainLooper())
             val home = "https://www.${info.second}/"
+            fun allCookies(): String {
+                val parts = LinkedHashMap<String, String>()
+                for (u in listOf(home, "https://${info.second}/", "https://m.${info.second}/", info.first)) {
+                    (CookieManager.getInstance().getCookie(u) ?: "").split(";").map { it.trim() }.filter { "=" in it }
+                        .forEach { parts[it.substringBefore("=")] = it.substringAfter("=") }
+                }
+                return parts.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            }
+            fun tryFinish(manual: Boolean): Boolean {
+                val c = allCookies()
+                val ok = c.split(";").any { it.trim().startsWith(info.third + "=") && it.trim().length > info.third.length + 1 }
+                if (ok) {
+                    done = true
+                    CookieManager.getInstance().flush()
+                    writeCookies(info.second, c)
+                    d.dismiss()
+                    push(JSONObject().put("type", "login").put("site", site).put("ok", true))
+                } else if (manual) {
+                    log("login $site: Done pressed, cookies=${c.split(";").map { it.trim().substringBefore("=") }}")
+                    android.widget.Toast.makeText(act, "Not logged in yet. Finish signing in first.", android.widget.Toast.LENGTH_SHORT).show()
+                }
+                return ok
+            }
             val poll = object : Runnable {
                 override fun run() {
                     if (done || !d.isShowing) return
-                    val c = CookieManager.getInstance().getCookie(home) ?: ""
-                    if (c.split(";").any { it.trim().startsWith(info.third + "=") && it.trim().length > info.third.length + 1 }) {
-                        done = true
-                        CookieManager.getInstance().flush()
-                        writeCookies(info.second, c)
-                        d.dismiss()
-                        push(JSONObject().put("type", "login").put("site", site).put("ok", true))
-                        return
-                    }
-                    h.postDelayed(this, 1000)
+                    if (!tryFinish(false)) h.postDelayed(this, 1000)
                 }
             }
+            doneBtn.setOnClickListener { tryFinish(true) }
+            closeBtn.setOnClickListener { d.dismiss() }
             d.setOnDismissListener { if (!done) { done = true; push(JSONObject().put("type", "login").put("site", site).put("ok", false)) } }
             d.show()
             wv.loadUrl(info.first)
