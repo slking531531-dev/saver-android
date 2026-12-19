@@ -21,6 +21,14 @@ jobs:
         run: gradle :app:assembleRelease --no-daemon --stacktrace
       - name: Rename
         run: cp app/build/outputs/apk/release/app-release.apk Saver.apk
+      - name: Verify APK (signature + package info)
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          ls -la Saver.apk
+          $BT/apksigner verify --verbose --print-certs Saver.apk
+          $BT/aapt2 dump badging Saver.apk | head -5
+          $BT/zipalign -c -v 4 Saver.apk | tail -2
+          sha256sum Saver.apk
       - uses: actions/upload-artifact@v4
         with:
           name: Saver-apk
